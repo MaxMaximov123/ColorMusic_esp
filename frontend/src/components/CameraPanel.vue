@@ -666,7 +666,6 @@ function doIpeyeLogout() {
               <div class="ctrl-name-area">
                 <span v-if="zoomScale > 1" class="zoom-pill">{{ zoomScale.toFixed(1) }}x</span>
                 <span class="ctrl-name">{{ currentCameraName }}</span>
-                <span v-if="detectorStatus && !showingHD" class="zoom-pill">YOLO: {{ detectorStatus }}</span>
               </div>
               <div class="ctrl-actions">
                 <button v-if="zoomScale > 1" class="ctrl-btn" @click.stop="resetZoom" title="Сбросить зум">
@@ -680,6 +679,7 @@ function doIpeyeLogout() {
                   <span class="material-icons">logout</span>
                 </button>
               </div>
+              <span v-if="detectorStatus && !showingHD" class="detector-status">YOLO: {{ detectorStatus }}</span>
             </div>
 
             <!-- Bottom controls: dot indicators -->
@@ -706,6 +706,7 @@ function doIpeyeLogout() {
           </div>
           <aside v-if="cameraMode === 'rtsp'" class="detection-log" aria-label="Журнал распознавания">
             <h3>Журнал распознавания</h3>
+            <div v-if="detectorStatus && !showingHD" class="log-status">YOLO: {{ detectorStatus }}</div>
             <p v-if="!detectionLog.length">Обнаружений пока нет</p>
             <table v-else>
               <thead><tr><th>Время</th><th>Объект</th><th>Уверенность</th></tr></thead>
@@ -836,7 +837,9 @@ function doIpeyeLogout() {
 .ctrl-top {
   position: absolute;
   top: 0; left: 0; right: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  line-height: 1.4;
   align-items: center;
   justify-content: space-between;
   padding: 8px 6px 22px;
@@ -845,6 +848,20 @@ function doIpeyeLogout() {
   z-index: 4;
 }
 .ctrl-top--fs { padding: 14px 14px 28px; }
+.detector-status {
+  grid-column: 1 / -1;
+  justify-self: start;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .8);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.log-status { font-size: 15px; line-height: 1.4; margin-bottom: 8px; color: #fff; }
 
 .ctrl-name-area {
   display: flex;

@@ -53,6 +53,7 @@ services:
       MKL_NUM_THREADS: "1"
       YOLO_MODEL: "${YOLO_MODEL:-yolo11n.pt}"
       YOLO_IMGSZ: "${YOLO_IMGSZ:-320}"
+      YOLO_CONF: "${YOLO_CONF:-0.35}"
     volumes:
       - yolo_models:/models
     restart: unless-stopped

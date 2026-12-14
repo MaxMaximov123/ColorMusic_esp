@@ -22,7 +22,7 @@ class GPU:
                 and self.nv.nvmlDeviceGetMemoryInfo(self.handle).free >= 1024**3)
 
 
-def infer(data, device, model, size, owner):
+def infer(data, device, model, size, confidence, owner):
     from inference import detect
     if device == "cuda:0" and owner is None:
         # Check again after cold imports. NVML reports host PIDs even when
@@ -37,7 +37,7 @@ def infer(data, device, model, size, owner):
         if len(pids) != 1:
             return None, None
         owner = pids.pop()
-    return owner, detect(data, device, model, size)
+    return owner, detect(data, device, model, size, confidence)
 
 
 class DetectorServer(HTTPServer):
@@ -45,6 +45,9 @@ class DetectorServer(HTTPServer):
         self.device = os.getenv("YOLO_DEVICE", "cpu")
         self.model = os.getenv("YOLO_MODEL", "yolo11n.pt")
         self.size = int(os.getenv("YOLO_IMGSZ", "320"))
+        self.confidence = float(os.getenv("YOLO_CONF", "0.35"))
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("YOLO_CONF must be between 0 and 1")
         if self.size not in range(160, 1281, 32):
             raise ValueError("YOLO_IMGSZ must be 160..1280 in steps of 32")
         if self.device not in ("cpu", "cuda:0"):
@@ -76,7 +79,8 @@ class DetectorServer(HTTPServer):
                 return None
             if self.pool is None:
                 self.pool = multiprocessing.get_context("spawn").Pool(1)
-            job = self.pool.apply_async(infer, (data, self.device, self.model, self.size, self.owner))
+            args = (data, self.device, self.model, self.size, self.confidence, self.owner)
+            job = self.pool.apply_async(infer, args)
             deadline = time.monotonic() + 90
             while not job.ready():
                 job.wait(0.5)
@@ -135,5 +139,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.nice(10)
     with DetectorServer(("0.0.0.0", 8080)) as server:
-        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}", flush=True)
+        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}, conf={server.confidence}", flush=True)
         server.serve_forever()
