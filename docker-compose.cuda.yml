@@ -1,0 +1,18 @@
+# Optional Linux/NVIDIA override. Only the yolo service sees the selected card.
+services:
+  yolo:
+    build:
+      args:
+        TORCH_VARIANT: cu128
+    environment:
+      YOLO_DEVICE: cuda:0
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${YOLO_GPU_ID:-0}"]
+              capabilities: [gpu]

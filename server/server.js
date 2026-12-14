@@ -474,11 +474,13 @@ function initRtspRelay() {
 let detectorTimer;
 function startDetector(streams) {
   let next = 0, busy = false, lastWarning = 0;
+  const interval = Number(process.env.YOLO_INTERVAL_MS) || 1000;
   const sampled = new WeakSet();
   detectorTimer = setInterval(async () => {
     if (busy) return;
     for (let i = 0; i < streams.length; i++) {
       const stream = streams[next++ % streams.length];
+      if (!stream.clients.size) continue;
       const { latestFragment, initSegment } = stream;
       if (!latestFragment || !initSegment || sampled.has(latestFragment)) continue;
       busy = true;
@@ -486,8 +488,9 @@ function startDetector(streams) {
       try {
         const res = await fetch('http://yolo:8080/detect', {
           method: 'POST', body: Buffer.concat([initSegment, latestFragment]),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(95000), // first sample may load/download weights
         });
+        if (res.status === 204) break; // GPU belongs to another compute job
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const { pts, boxes } = await res.json();
         if (stream.initSegment === initSegment && Number.isFinite(pts) && Array.isArray(boxes)) {
@@ -504,7 +507,7 @@ function startDetector(streams) {
       } finally { busy = false; }
       break;
     }
-  }, 250);
+  }, Math.max(250, Math.min(60000, interval)));
 }
 
 app.get('/api/cameras', authMiddleware, (req, res) => {

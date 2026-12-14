@@ -50,13 +50,16 @@ services:
     environment:
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      YOLO_MODEL: "${YOLO_MODEL:-yolo11n.pt}"
+      YOLO_IMGSZ: "${YOLO_IMGSZ:-320}"
     volumes:
       - yolo_models:/models
     restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: "1.0"
+          cpus: "0.5"
           memory: 1536M
 
 volumes:
