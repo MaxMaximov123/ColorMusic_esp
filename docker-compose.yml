@@ -34,6 +34,7 @@ services:
     env_file: .env
     environment:
       NODE_OPTIONS: "--max-old-space-size=256"
+      COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
     depends_on:
       - postgres
     restart: unless-stopped
@@ -43,5 +44,21 @@ services:
           cpus: "1.0"
           memory: 384M
 
+  yolo:
+    profiles: ["yolo"]
+    build: ./rtsp_detector/service
+    environment:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    volumes:
+      - yolo_models:/models
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
+
 volumes:
   pgdata:
+  yolo_models:

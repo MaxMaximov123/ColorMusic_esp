@@ -1,5 +1,5 @@
 // One socket and one independent MSE timeline per quality.
-export function openCameraPlayer(video, url, { ready, failed }) {
+export function openCameraPlayer(video, url, { ready, failed, detections }) {
   const Source = window.ManagedMediaSource || window.MediaSource
   const socket = new WebSocket(url)
   socket.binaryType = 'arraybuffer'
@@ -56,6 +56,7 @@ export function openCameraPlayer(video, url, { ready, failed }) {
     try {
       if (typeof data === 'string') {
         const msg = JSON.parse(data)
+        if (msg.type === 'detections') detections?.(msg)
         if (msg.error || msg.status === 'reconnecting') fail(msg.error || 'Камера переподключается...')
       } else if (new Uint8Array(data)[0] === 6) {
         const mime = `video/mp4; codecs="${new TextDecoder().decode(data.slice(1))}"`

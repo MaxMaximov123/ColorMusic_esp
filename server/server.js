@@ -19,6 +19,8 @@ const ADMIN_PASS = process.env.ADMIN_PASS || 'admin';
 // ── RTSP Cameras ──
 
 const RTSP_CAMERAS = [];
+const HD_ENABLED = process.env.RTSP_HD_ENABLED === 'true';
+const YOLO_ENABLED = (process.env.COMPOSE_PROFILES || '').split(',').some(p => p.trim() === 'yolo');
 for (let i = 1; i <= 10; i++) {
   const camUrl = process.env[`RTSP_CAM${i}_URL`];
   if (camUrl) {
@@ -459,11 +461,50 @@ function initRtspRelay() {
   for (const cam of RTSP_CAMERAS) {
     const stream = new RtspStream(cam);
     rtspStreams.set(cam.id, stream);
-    if (cam.highUrl !== cam.url) {
+    if (HD_ENABLED && !YOLO_ENABLED && cam.highUrl !== cam.url) {
       highStreams.set(cam.id, new RtspStream({ ...cam, id: `${cam.id}/HD`, url: cam.highUrl }));
     }
     stream.start();
   }
+  if (YOLO_ENABLED) startDetector([...rtspStreams.values()]);
+}
+
+// Sample the already cached, keyframe-aligned preview GOPs, round-robin.
+// One inference in flight across all cameras; never queue work in the relay.
+let detectorTimer;
+function startDetector(streams) {
+  let next = 0, busy = false, lastWarning = 0;
+  const sampled = new WeakSet();
+  detectorTimer = setInterval(async () => {
+    if (busy) return;
+    for (let i = 0; i < streams.length; i++) {
+      const stream = streams[next++ % streams.length];
+      const { latestFragment, initSegment } = stream;
+      if (!latestFragment || !initSegment || sampled.has(latestFragment)) continue;
+      busy = true;
+      sampled.add(latestFragment);
+      try {
+        const res = await fetch('http://yolo:8080/detect', {
+          method: 'POST', body: Buffer.concat([initSegment, latestFragment]),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const { pts, boxes } = await res.json();
+        if (stream.initSegment === initSegment && Number.isFinite(pts) && Array.isArray(boxes)) {
+          const message = JSON.stringify({ type: 'detections', pts, boxes });
+          for (const ws of stream.clients) {
+            if (ws.readyState === 1 && ws._rtspInitSent && !ws.bufferedAmount) ws.send(message);
+          }
+        }
+      } catch (err) {
+        if (Date.now() - lastWarning > 30000) {
+          console.warn(`[yolo] detector unavailable: ${err.message}`);
+          lastWarning = Date.now();
+        }
+      } finally { busy = false; }
+      break;
+    }
+  }, 250);
 }
 
 app.get('/api/cameras', authMiddleware, (req, res) => {
@@ -1074,6 +1115,7 @@ const pingTimer = setInterval(() => {
 
 server.on('close', () => {
   clearInterval(pingTimer);
+  clearInterval(detectorTimer);
   for (const stream of rtspStreams.values()) stream.stop();
   for (const stream of highStreams.values()) stream.stop();
 });

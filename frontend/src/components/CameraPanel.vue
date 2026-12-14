@@ -26,6 +26,29 @@ const hdVideoRef = ref(null)
 const showingHD = ref(false)
 let disposeViewer = null
 let unmounted = false
+const boxes = ref([])
+const frameAspect = ref(16 / 9)
+let samples = [], detectionExpiry
+
+function syncBoxes() {
+  const video = videoRef.value
+  if (!video?.videoHeight || !samples.length) return
+  frameAspect.value = video.videoWidth / video.videoHeight
+  const t = video.currentTime
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i].pts <= t + 0.1 && t - samples[i].pts < 2) {
+      boxes.value = samples[i].boxes
+      return
+    }
+  }
+  boxes.value = []
+}
+
+function clearBoxes() {
+  clearTimeout(detectionExpiry)
+  samples = []
+  boxes.value = []
+}
 
 // Zoom (transform-origin: 0 0; transform: translate(px,py) scale(S))
 const zoomScale = ref(1)
@@ -168,6 +191,7 @@ async function doIpeyeLogin() {
 
 // --- Stream ---
 function stopStream() {
+  clearBoxes()
   disposeViewer?.()
   disposeViewer = null
   showingHD.value = false
@@ -200,10 +224,18 @@ function startStream() {
   }
   function startLow() {
     low = openCameraPlayer(videoRef.value, url, {
+      detections(sample) {
+        samples.push(sample)
+        if (samples.length > 8) samples.shift()
+        syncBoxes()
+        clearTimeout(detectionExpiry)
+        detectionExpiry = setTimeout(clearBoxes, 2500)
+      },
       ready() {
         streamError.value = streamStatus.value = ''
       },
       failed(message) {
+        clearBoxes()
         low = null
         streamStatus.value = ''
         streamError.value = message
@@ -215,6 +247,7 @@ function startStream() {
     high = openCameraPlayer(hdVideoRef.value, url + '&quality=high', {
       ready() {
         showingHD.value = true
+        clearBoxes()
         streamError.value = streamStatus.value = ''
         clearTimeout(lowRetry)
         low?.()
@@ -456,7 +489,7 @@ function toggleFullscreen() {
       const p = fn.call(el)
       if (p && p.catch) p.catch(() => {
         const video = showingHD.value ? hdVideoRef.value : videoRef.value
-        if (video && video.webkitEnterFullscreen) {
+        if (cameraMode.value !== 'rtsp' && video && video.webkitEnterFullscreen) {
           try { video.webkitEnterFullscreen() } catch { enterFsFallback() }
         } else {
           enterFsFallback()
@@ -467,7 +500,7 @@ function toggleFullscreen() {
     }
   } else {
     const video = showingHD.value ? hdVideoRef.value : videoRef.value
-    if (video && video.webkitEnterFullscreen) {
+    if (cameraMode.value !== 'rtsp' && video && video.webkitEnterFullscreen) {
       try { video.webkitEnterFullscreen() } catch { enterFsFallback() }
     } else {
       enterFsFallback()
@@ -585,9 +618,21 @@ function doIpeyeLogout() {
 
             <div class="video-track" :style="{ transform: `translateX(${swipeOffset}px)` }">
               <video ref="videoRef" autoplay muted playsinline disableRemotePlayback
+                     @timeupdate="syncBoxes"
                      class="video-el" :class="{ standby: showingHD }" :style="zoomStyle" />
               <video v-if="cameraMode === 'rtsp'" ref="hdVideoRef" autoplay muted playsinline disableRemotePlayback
                      class="video-el" :class="{ standby: !showingHD }" :style="zoomStyle" />
+              <svg v-if="boxes.length && !showingHD" class="object-overlay" aria-hidden="true"
+                   :viewBox="`0 0 ${frameAspect * 1000} 1000`" :style="zoomStyle">
+                <g v-for="({ xyxy: [x, y, right, bottom], label }, i) in boxes" :key="i">
+                  <rect :x="x * frameAspect * 1000" :y="y * 1000"
+                        :width="(right - x) * frameAspect * 1000" :height="(bottom - y) * 1000"
+                        fill="none" stroke="#38ff90" stroke-width="2" vector-effect="non-scaling-stroke" />
+                  <text :x="x * frameAspect * 1000 + 4" :y="Math.max(32, y * 1000 - 4)"
+                        fill="#38ff90" stroke="#111" stroke-width="4" paint-order="stroke"
+                        font-size="32">{{ label }}</text>
+                </g>
+              </svg>
             </div>
 
             <!-- Top controls: name + buttons in one bar -->
@@ -737,6 +782,7 @@ function doIpeyeLogout() {
 }
 
 .video-el.standby { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.object-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
 /* --- Top controls --- */
 .ctrl-top {
@@ -1115,6 +1161,7 @@ html.cam-fs-active .camera-panel .video-track {
   align-items: center;
   justify-content: center;
 }
+html.cam-fs-active .camera-panel .object-overlay { transform: none !important; }
 html.cam-fs-active .camera-panel .video-el {
   width: 100% !important;
   height: 100% !important;
