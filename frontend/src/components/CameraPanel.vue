@@ -1,5 +1,6 @@
 <script setup>
 import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
+import { openCameraPlayer } from '../composables/openCameraPlayer.js'
 import { useAuth } from '../composables/useAuth.js'
 
 const { getToken } = useAuth()
@@ -9,7 +10,6 @@ const ipeyePassword = ref('')
 const ipeyeSession = ref(null)
 const cameras = ref([])
 const selectedCamera = ref(null)
-const streaming = ref(false)
 const loginLoading = ref(false)
 const loginError = ref('')
 const streamStatus = ref('')
@@ -22,15 +22,10 @@ const cameraMode = ref(null) // 'rtsp' | 'ipeye'
 const videoRef = ref(null)
 const viewportRef = ref(null)
 
-let ws = null
-let mediaSource = null
-let sourceBuffer = null
-let appendQueue = []
-let streamingStarted = false
-let liveEdgeTimer = null
-let gopDecode = null
-let reconnectTimer = null
-let reconnectCount = 0
+const hdVideoRef = ref(null)
+const showingHD = ref(false)
+let disposeViewer = null
+let unmounted = false
 
 // Zoom (transform-origin: 0 0; transform: translate(px,py) scale(S))
 const zoomScale = ref(1)
@@ -96,6 +91,7 @@ function onFullscreenChange() {
 }
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   document.addEventListener('webkitfullscreenchange', onFullscreenChange)
 
@@ -135,7 +131,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+  unmounted = true
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   stopStream()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
@@ -170,237 +167,70 @@ async function doIpeyeLogin() {
 }
 
 // --- Stream ---
-function startStream() {
-  if (!selectedCamera.value) return
-  if (cameraMode.value === 'ipeye' && !ipeyeSession.value) return
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-  if (ws) { ws.onclose = null; ws.onerror = null; ws.close(); ws = null }
-  cleanupMse()
-
-  streamError.value = ''
-  streamStatus.value = 'Подключение...'
-  streaming.value = true
-
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const token = encodeURIComponent(getToken())
-  let wsUrl
-  if (cameraMode.value === 'rtsp') {
-    wsUrl = `${protocol}//${location.host}/ws/rtsp?camera=${encodeURIComponent(selectedCamera.value)}&token=${token}`
-  } else {
-    wsUrl = `${protocol}//${location.host}/ws/camera?session=${encodeURIComponent(ipeyeSession.value)}&camera=${encodeURIComponent(selectedCamera.value)}&token=${token}`
-  }
-  connectToStream(wsUrl)
+function stopStream() {
+  disposeViewer?.()
+  disposeViewer = null
+  showingHD.value = false
+  streamStatus.value = ''
 }
 
-function connectToStream(wsUrl) {
-  sourceBuffer = null
-  appendQueue = []
-  streamingStarted = false
-  gopDecode = null
+function onVisibilityChange() {
+  if (cameraMode.value !== 'rtsp') return
+  if (document.hidden) stopStream()
+  else startStream()
+}
 
-  const video = videoRef.value
-  if (!video) return
-
-  const MSrc = window.ManagedMediaSource || window.MediaSource
-  if (!MSrc) {
-    streamError.value = 'Браузер не поддерживает видеотрансляцию'
-    streaming.value = false
-    return
+function startStream() {
+  stopStream()
+  const camera = cameras.value.find(c => c.id === selectedCamera.value)
+  const rtsp = cameraMode.value === 'rtsp'
+  if (unmounted || !camera || !videoRef.value || (rtsp ? document.hidden : !ipeyeSession.value)) return
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const query = new URLSearchParams({ camera: camera.id, token: getToken() })
+  if (!rtsp) query.set('session', ipeyeSession.value)
+  const url = `${protocol}//${location.host}/ws/${rtsp ? 'rtsp' : 'camera'}?${query}`
+  streamError.value = ''
+  streamStatus.value = 'Подключение...'
+  let low, high, lowRetry, highRetry
+  disposeViewer = () => {
+    clearTimeout(lowRetry)
+    clearTimeout(highRetry)
+    low?.()
+    high?.()
   }
-
-  let pendingPackets = []
-
-  function initMse(codecStr) {
-    cleanupMse()
-    pendingPackets = []
-
-    mediaSource = new MSrc()
-    video.disableRemotePlayback = true
-    video.src = URL.createObjectURL(mediaSource)
-
-    mediaSource.addEventListener('sourceopen', () => {
-      if (!mediaSource || mediaSource.readyState !== 'open') return
-      const mimeType = `video/mp4; codecs="${codecStr}"`
-      if (!MSrc.isTypeSupported(mimeType)) {
-        streamError.value = 'Браузер не поддерживает кодек: ' + codecStr
-        stopStream()
-        return
-      }
-      sourceBuffer = mediaSource.addSourceBuffer(mimeType)
-      sourceBuffer.mode = 'segments'
-      try { mediaSource.duration = Infinity } catch {}
-      sourceBuffer.addEventListener('updateend', onUpdateEnd)
-      sourceBuffer.addEventListener('error', () => {
-        streamError.value = 'Ошибка декодирования видео'
-      })
-      if (pendingPackets.length > 0) {
-        for (const pkt of pendingPackets) pushPacket(pkt)
-        pendingPackets = []
-        if (video.paused) video.play().catch(() => {})
+  function startLow() {
+    low = openCameraPlayer(videoRef.value, url, {
+      ready() {
+        streamError.value = streamStatus.value = ''
+      },
+      failed(message) {
+        low = null
+        streamStatus.value = ''
+        streamError.value = message
+        if (rtsp) lowRetry = setTimeout(startLow, 3000)
       }
     })
   }
-
-  ws = new WebSocket(wsUrl)
-  ws.binaryType = 'arraybuffer'
-
-  ws.onmessage = (event) => {
-    if (typeof event.data === 'string') {
-      try {
-        const msg = JSON.parse(event.data)
-        if (msg.error) { streamError.value = msg.error; stopStream(); return }
-        if (msg.status === 'connected') {
-          streamStatus.value = 'Ожидание видеоданных...'
-          reconnectCount = 0
+  function startHigh() {
+    high = openCameraPlayer(hdVideoRef.value, url + '&quality=high', {
+      ready() {
+        showingHD.value = true
+        streamError.value = streamStatus.value = ''
+        clearTimeout(lowRetry)
+        low?.()
+        low = null
+      },
+      failed() {
+        if (showingHD.value) {
+          showingHD.value = false
+          startLow()
         }
-        if (msg.status === 'connecting') {
-          streamStatus.value = 'Подключение к камере...'
-        }
-        if (msg.status === 'reconnecting') {
-          streamStatus.value = 'Камера переподключается...'
-        }
-      } catch {}
-      return
-    }
-
-    const data = new Uint8Array(event.data)
-    if (data[0] === 6) {
-      const codecStr = new TextDecoder().decode(data.slice(1))
-      streamStatus.value = ''
-      initMse(codecStr)
-      return
-    }
-
-    if (!sourceBuffer) {
-      pendingPackets.push(event.data)
-      return
-    }
-    pushPacket(event.data)
-    if (video.paused) video.play().catch(() => {})
-  }
-
-  ws.onclose = () => {
-    ws = null
-    streaming.value = false
-    streamStatus.value = ''
-    cleanupMse()
-    if (!streamError.value) scheduleReconnect()
-  }
-
-  ws.onerror = () => {
-    streamError.value = 'Ошибка соединения с камерой'
-  }
-}
-
-function pushPacket(packet) {
-  const view = new Uint8Array(packet)
-  if (!streamingStarted && !sourceBuffer.updating) {
-    try {
-      sourceBuffer.appendBuffer(view)
-      streamingStarted = true
-    } catch {
-      streamError.value = 'Ошибка буфера видео'
-      stopStream()
-    }
-    return
-  }
-  appendQueue.push(view)
-  if (!sourceBuffer.updating) loadPacket()
-}
-
-function loadPacket() {
-  if (!sourceBuffer || sourceBuffer.updating) return
-  if (appendQueue.length > 0) {
-    try { sourceBuffer.appendBuffer(appendQueue.shift()) }
-    catch { stopStream() }
-  } else {
-    streamingStarted = false
-  }
-}
-
-function onUpdateEnd() {
-  if (!sourceBuffer) return
-  if (sourceBuffer.buffered.length > 0) {
-    const bufferedEnd = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1)
-
-    if (streamStatus.value) {
-      streamStatus.value = ''
-      startLiveEdgeSeeker()
-    }
-
-    const video = videoRef.value
-    if (video) {
-      if (!gopDecode) {
-        video.currentTime = bufferedEnd - 0.1
-        gopDecode = true
-        if (video.paused) video.play().catch(() => {})
+        highRetry = setTimeout(startHigh, 30000)
       }
-      if (bufferedEnd - video.currentTime > 3) {
-        video.currentTime = bufferedEnd - 0.5
-      }
-    }
-
-    const start = sourceBuffer.buffered.start(0)
-    if (bufferedEnd - start > 30) {
-      try { sourceBuffer.remove(start, bufferedEnd - 10); return } catch {}
-    }
+    })
   }
-  loadPacket()
-}
-
-function startLiveEdgeSeeker() {
-  if (liveEdgeTimer) return
-  liveEdgeTimer = setInterval(() => {
-    const video = videoRef.value
-    if (!video || !sourceBuffer || !sourceBuffer.buffered.length) return
-    const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1)
-    if (end - video.currentTime > 3) video.currentTime = end - 0.5
-  }, 3000)
-}
-
-function cleanupMse() {
-  appendQueue = []
-  streamingStarted = false
-  gopDecode = null
-  if (liveEdgeTimer) { clearInterval(liveEdgeTimer); liveEdgeTimer = null }
-  if (sourceBuffer) {
-    try {
-      sourceBuffer.removeEventListener('updateend', onUpdateEnd)
-      if (mediaSource && mediaSource.readyState === 'open') mediaSource.removeSourceBuffer(sourceBuffer)
-    } catch {}
-    sourceBuffer = null
-  }
-  if (mediaSource && mediaSource.readyState === 'open') {
-    try { mediaSource.endOfStream() } catch {}
-  }
-  mediaSource = null
-  const video = videoRef.value
-  if (video) {
-    URL.revokeObjectURL(video.src)
-    video.src = ''
-    video.load()
-  }
-}
-
-function stopStream() {
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-  reconnectCount = 0
-  if (ws) { ws.onclose = null; ws.onerror = null; ws.close(); ws = null }
-  streaming.value = false
-  streamStatus.value = ''
-  cleanupMse()
-}
-
-function scheduleReconnect() {
-  if (cameraMode.value !== 'rtsp' || !selectedCamera.value) return
-  if (reconnectCount >= 10) return
-  reconnectCount++
-  const delay = Math.min(1000 * Math.pow(1.5, reconnectCount - 1), 10000)
-  streamStatus.value = 'Переподключение...'
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null
-    if (selectedCamera.value) startStream()
-  }, delay)
+  startLow()
+  if (rtsp && camera.hasHD) startHigh()
 }
 
 // --- Camera switching ---
@@ -625,7 +455,7 @@ function toggleFullscreen() {
     try {
       const p = fn.call(el)
       if (p && p.catch) p.catch(() => {
-        const video = videoRef.value
+        const video = showingHD.value ? hdVideoRef.value : videoRef.value
         if (video && video.webkitEnterFullscreen) {
           try { video.webkitEnterFullscreen() } catch { enterFsFallback() }
         } else {
@@ -636,7 +466,7 @@ function toggleFullscreen() {
       enterFsFallback()
     }
   } else {
-    const video = videoRef.value
+    const video = showingHD.value ? hdVideoRef.value : videoRef.value
     if (video && video.webkitEnterFullscreen) {
       try { video.webkitEnterFullscreen() } catch { enterFsFallback() }
     } else {
@@ -755,7 +585,9 @@ function doIpeyeLogout() {
 
             <div class="video-track" :style="{ transform: `translateX(${swipeOffset}px)` }">
               <video ref="videoRef" autoplay muted playsinline disableRemotePlayback
-                     class="video-el" :style="zoomStyle" />
+                     class="video-el" :class="{ standby: showingHD }" :style="zoomStyle" />
+              <video v-if="cameraMode === 'rtsp'" ref="hdVideoRef" autoplay muted playsinline disableRemotePlayback
+                     class="video-el" :class="{ standby: !showingHD }" :style="zoomStyle" />
             </div>
 
             <!-- Top controls: name + buttons in one bar -->
@@ -893,6 +725,7 @@ function doIpeyeLogout() {
 }
 
 .video-track {
+  position: relative;
   width: 100%;
   transition: transform 0.15s ease-out;
 }
@@ -902,6 +735,8 @@ function doIpeyeLogout() {
   width: 100%;
   height: auto;
 }
+
+.video-el.standby { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
 
 /* --- Top controls --- */
 .ctrl-top {

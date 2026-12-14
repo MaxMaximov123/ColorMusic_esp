@@ -25,7 +25,8 @@ for (let i = 1; i <= 10; i++) {
     RTSP_CAMERAS.push({
       id: `cam${i}`,
       name: process.env[`RTSP_CAM${i}_NAME`] || `Камера ${i}`,
-      url: camUrl,
+      url: process.env[`RTSP_CAM${i}_LOW_URL`] || camUrl.replace(/^(rtsp:\/\/[^?#]+\/\d+)0(?=[?#]|$)/i, (_, prefix) => prefix + '1'),
+      highUrl: process.env[`RTSP_CAM${i}_HIGH_URL`] || camUrl.replace(/^(rtsp:\/\/[^?#]+\/\d+)1(?=[?#]|$)/i, (_, prefix) => prefix + '0'),
     });
   }
 }
@@ -211,7 +212,7 @@ class RtspStream {
   }
 
   start() {
-    if (this.stopped) return;
+    if (this.stopped || this.ffmpeg) return;
     this.ready = false;
     this.initSegment = null;
     this.codec = null;
@@ -385,6 +386,7 @@ class RtspStream {
   broadcast(data) {
     for (const ws of this.clients) {
       if (ws.readyState === 1 && ws._rtspInitSent) {
+        if (ws.bufferedAmount > 2 * 1024 * 1024) continue; // skip stale GOPs on slow links
         ws.send(data, { binary: true });
       }
     }
@@ -409,13 +411,16 @@ class RtspStream {
 
   stop() {
     this.stopped = true;
+    this.ready = false;
+    this.latestFragment = this.initSegment = this.pendingMoof = null;
+    this.fragBuf = Buffer.alloc(0);
     this._clearStallTimer();
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     if (this.ffmpeg) {
       this.ffmpeg.stdout.removeAllListeners();
       this.ffmpeg.stderr.removeAllListeners();
-      this.ffmpeg.removeAllListeners();
-      this.ffmpeg.kill('SIGTERM');
+      this.ffmpeg.removeAllListeners('close');
+      this.ffmpeg.kill('SIGKILL');
       this.ffmpeg = null;
     }
   }
@@ -446,6 +451,7 @@ class RtspStream {
 }
 
 const rtspStreams = new Map();
+const highStreams = new Map();
 
 function initRtspRelay() {
   if (RTSP_CAMERAS.length === 0) return;
@@ -453,6 +459,9 @@ function initRtspRelay() {
   for (const cam of RTSP_CAMERAS) {
     const stream = new RtspStream(cam);
     rtspStreams.set(cam.id, stream);
+    if (cam.highUrl !== cam.url) {
+      highStreams.set(cam.id, new RtspStream({ ...cam, id: `${cam.id}/HD`, url: cam.highUrl }));
+    }
     stream.start();
   }
 }
@@ -460,7 +469,7 @@ function initRtspRelay() {
 app.get('/api/cameras', authMiddleware, (req, res) => {
   res.json(RTSP_CAMERAS.map(c => {
     const s = rtspStreams.get(c.id);
-    return { id: c.id, name: c.name, online: !!s?.ffmpeg, ready: !!s?.ready };
+    return { id: c.id, name: c.name, online: !!s?.ffmpeg, ready: !!s?.ready, hasHD: highStreams.has(c.id) };
   }));
 });
 
@@ -484,6 +493,8 @@ app.post('/api/cameras/restart', authMiddleware, async (req, res) => {
     const cam = stream.camera;
     send({ event: 'restarting', id, name: cam.name, done, total });
     console.log(`[rtsp] restart: ${id} (${done + 1}/${total})`);
+    // Viewers fall back to preview and request HD again on demand.
+    for (const ws of highStreams.get(id)?.clients || []) ws.close(1012, 'Camera restart');
     await stream.restart();
     done++;
     send({ event: 'connected', id, name: cam.name, done, total });
@@ -1005,12 +1016,13 @@ wssCamera.on('connection', (clientWs, req) => {
 // ── RTSP WS ──
 
 wssRtsp.on('connection', (ws, req) => {
-  const { camera } = url.parse(req.url, true).query;
+  const { camera, quality } = url.parse(req.url, true).query;
 
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
-  const stream = camera && rtspStreams.get(camera);
+  const hd = quality === 'high';
+  const stream = (hd ? highStreams : rtspStreams).get(camera);
   if (!stream) {
     ws.send(JSON.stringify({ error: 'Camera not found' }));
     ws.close();
@@ -1018,14 +1030,21 @@ wssRtsp.on('connection', (ws, req) => {
   }
 
   console.log(`[rtsp-ws] client connected to ${camera} (${stream.clients.size + 1} viewers)`);
+  if (hd && !stream.clients.size) {
+    stream.stopped = false;
+    stream.restartDelay = 1000;
+    stream.start();
+  }
   stream.addClient(ws);
 
-  ws.on('close', () => {
+  const leave = () => {
+    if (!stream.clients.has(ws)) return;
     stream.removeClient(ws);
+    if (hd && !stream.clients.size) stream.stop();
     console.log(`[rtsp-ws] client left ${camera} (${stream.clients.size} viewers)`);
-  });
-
-  ws.on('error', () => stream.removeClient(ws));
+  };
+  ws.on('close', leave);
+  ws.on('error', leave);
 });
 
 // ── Keepalive ──
@@ -1056,6 +1075,7 @@ const pingTimer = setInterval(() => {
 server.on('close', () => {
   clearInterval(pingTimer);
   for (const stream of rtspStreams.values()) stream.stop();
+  for (const stream of highStreams.values()) stream.stop();
 });
 
 // ── Start ──
