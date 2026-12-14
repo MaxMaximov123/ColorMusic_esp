@@ -472,6 +472,14 @@ function initRtspRelay() {
 // Sample the already cached, keyframe-aligned preview GOPs, round-robin.
 // One inference in flight across all cameras; never queue work in the relay.
 let detectorTimer;
+function sendDetectorEvent(stream, event) {
+  const message = JSON.stringify(event);
+  for (const ws of stream.clients) {
+    // Let small metadata messages follow queued video on a slow uplink.
+    if (ws.readyState === 1 && ws._rtspInitSent && ws.bufferedAmount <= 2 * 1024 * 1024) ws.send(message);
+  }
+}
+
 function startDetector(streams) {
   let next = 0, busy = false, lastWarning = 0;
   const interval = Number(process.env.YOLO_INTERVAL_MS) || 1000;
@@ -490,16 +498,20 @@ function startDetector(streams) {
           method: 'POST', body: Buffer.concat([initSegment, latestFragment]),
           signal: AbortSignal.timeout(95000), // first sample may load/download weights
         });
-        if (res.status === 204) break; // GPU belongs to another compute job
+        if (res.status === 204) {
+          if (stream.initSegment === initSegment) sendDetectorEvent(stream, { type: 'detectorState', state: 'busy' });
+          break;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const { pts, boxes } = await res.json();
         if (stream.initSegment === initSegment && Number.isFinite(pts) && Array.isArray(boxes)) {
-          const message = JSON.stringify({ type: 'detections', pts, boxes });
-          for (const ws of stream.clients) {
-            if (ws.readyState === 1 && ws._rtspInitSent && !ws.bufferedAmount) ws.send(message);
-          }
+          // FFmpeg starts each moof with mfhd, whose sequence_number is at offset 20.
+          const seq = latestFragment.length >= 24 && latestFragment.toString('ascii', 12, 16) === 'mfhd'
+            ? latestFragment.readUInt32BE(20) : null;
+          sendDetectorEvent(stream, { type: 'detections', detectedAt: Date.now(), seq, pts, boxes });
         }
       } catch (err) {
+        if (stream.initSegment === initSegment) sendDetectorEvent(stream, { type: 'detectorState', state: 'unavailable' });
         if (Date.now() - lastWarning > 30000) {
           console.warn(`[yolo] detector unavailable: ${err.message}`);
           lastWarning = Date.now();
@@ -513,7 +525,7 @@ function startDetector(streams) {
 app.get('/api/cameras', authMiddleware, (req, res) => {
   res.json(RTSP_CAMERAS.map(c => {
     const s = rtspStreams.get(c.id);
-    return { id: c.id, name: c.name, online: !!s?.ffmpeg, ready: !!s?.ready, hasHD: highStreams.has(c.id) };
+    return { id: c.id, name: c.name, online: !!s?.ffmpeg, ready: !!s?.ready, hasHD: highStreams.has(c.id), detector: YOLO_ENABLED };
   }));
 });
 

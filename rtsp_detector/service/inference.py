@@ -26,6 +26,7 @@ def detect(data, device, model_path, imgsz):
         image = last.to_ndarray(format="bgr24")
     result = model.predict(image, imgsz=imgsz, conf=0.35, max_det=40, batch=1,
                            device=device, half=device.startswith("cuda"), verbose=False)[0]
-    boxes = [{"xyxy": xyxy, "label": result.names[int(cls)]}
-             for xyxy, cls in zip(result.boxes.xyxyn.tolist(), result.boxes.cls.tolist())]
+    boxes = [{"xyxy": xyxy, "label": result.names[int(cls)], "confidence": round(conf, 4)}
+             for xyxy, cls, conf in zip(result.boxes.xyxyn.tolist(), result.boxes.cls.tolist(),
+                                        result.boxes.conf.tolist())]
     return {"pts": pts, "boxes": boxes}

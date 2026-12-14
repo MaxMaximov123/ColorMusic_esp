@@ -1,10 +1,24 @@
 // One socket and one independent MSE timeline per quality.
-export function openCameraPlayer(video, url, { ready, failed, detections }) {
+export function openCameraPlayer(video, url, { ready, failed, detections, detectorState }) {
   const Source = window.ManagedMediaSource || window.MediaSource
   const socket = new WebSocket(url)
   socket.binaryType = 'arraybuffer'
   let closed = false, media, buffer, objectUrl, first = true
   let queue = []
+  let appendingSeq = null
+  const fragmentEnds = new Map(), pendingDetections = new Map()
+  function remember(map, key, value) {
+    map.set(key, value)
+    if (map.size > 32) map.delete(map.keys().next().value)
+  }
+  function onDetection(msg) {
+    if (!detections) return
+    if (msg.seq == null) return detections(msg) // older relay
+    if (!fragmentEnds.has(msg.seq)) return remember(pendingDetections, msg.seq, msg)
+    // The detector samples the LAST frame of this exact fragment. Use the
+    // browser's presentation timeline, even if MSE adjusted the original PTS.
+    detections({ ...msg, pts: fragmentEnds.get(msg.seq) - 0.1 })
+  }
   let watchdog
   const arm = () => {
     clearTimeout(watchdog)
@@ -19,7 +33,7 @@ export function openCameraPlayer(video, url, { ready, failed, detections }) {
     video.removeEventListener('playing', playing)
     video.removeEventListener('error', decodeError)
     video.removeEventListener('timeupdate', arm)
-    if (buffer) buffer.removeEventListener('updateend', drain)
+    if (buffer) buffer.removeEventListener('updateend', appended)
     video.removeAttribute('src')
     video.load()
     if (objectUrl) URL.revokeObjectURL(objectUrl)
@@ -32,6 +46,17 @@ export function openCameraPlayer(video, url, { ready, failed, detections }) {
   }
   function decodeError() { fail('Ошибка декодирования видео') }
   function playing() { if (!closed) ready() }
+  function appended() {
+    let sample
+    if (appendingSeq !== null && buffer.buffered.length) {
+      remember(fragmentEnds, appendingSeq, buffer.buffered.end(buffer.buffered.length - 1))
+      sample = pendingDetections.get(appendingSeq)
+      pendingDetections.delete(appendingSeq)
+    }
+    appendingSeq = null
+    drain()
+    if (sample) onDetection(sample)
+  }
   function drain() {
     if (closed || !buffer || buffer.updating) return
     try {
@@ -45,7 +70,13 @@ export function openCameraPlayer(video, url, { ready, failed, detections }) {
         if (video.paused) video.play().catch(() => {})
         if (end - start > 30) { buffer.remove(start, end - 10); return }
       }
-      if (queue.length) buffer.appendBuffer(queue.shift())
+      if (queue.length) {
+        const packet = queue.shift()
+        const view = new DataView(packet)
+        if (detections && view.byteLength >= 24 && view.getUint32(4) === 0x6d6f6f66 &&
+            view.getUint32(12) === 0x6d666864) appendingSeq = view.getUint32(20)
+        buffer.appendBuffer(packet)
+      }
     } catch { decodeError() }
   }
   video.addEventListener('playing', playing)
@@ -56,7 +87,11 @@ export function openCameraPlayer(video, url, { ready, failed, detections }) {
     try {
       if (typeof data === 'string') {
         const msg = JSON.parse(data)
-        if (msg.type === 'detections') detections?.(msg)
+        if (msg.type === 'detections') {
+          detectorState?.('result', msg)
+          onDetection(msg)
+        }
+        if (msg.type === 'detectorState') detectorState?.(msg.state)
         if (msg.error || msg.status === 'reconnecting') fail(msg.error || 'Камера переподключается...')
       } else if (new Uint8Array(data)[0] === 6) {
         const mime = `video/mp4; codecs="${new TextDecoder().decode(data.slice(1))}"`
@@ -66,7 +101,7 @@ export function openCameraPlayer(video, url, { ready, failed, detections }) {
           if (closed || buffer) return
           try {
             buffer = media.addSourceBuffer(mime)
-            buffer.addEventListener('updateend', drain)
+            buffer.addEventListener('updateend', appended)
             buffer.addEventListener('error', decodeError)
             drain()
           } catch { decodeError() }

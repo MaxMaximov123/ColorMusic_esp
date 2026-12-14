@@ -27,6 +27,21 @@ const showingHD = ref(false)
 let disposeViewer = null
 let unmounted = false
 const boxes = ref([])
+const detectorStatus = ref('')
+const logsByCamera = ref({})
+const detectionLog = computed(() => logsByCamera.value[selectedCamera.value] || [])
+const logClock = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+let logId = 0
+
+function logDetections(cameraId, { boxes, detectedAt }) {
+  if (!boxes.length) return
+  const time = logClock.format(detectedAt ?? Date.now())
+  const entries = boxes.map(({ label, confidence }) => ({
+    id: ++logId, time, label,
+    probability: Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : '—'
+  }))
+  logsByCamera.value[cameraId] = entries.concat(logsByCamera.value[cameraId] || []).slice(0, 100)
+}
 const frameAspect = ref(16 / 9)
 let samples = [], detectionExpiry
 
@@ -36,7 +51,7 @@ function syncBoxes() {
   frameAspect.value = video.videoWidth / video.videoHeight
   const t = video.currentTime
   for (let i = samples.length - 1; i >= 0; i--) {
-    if (samples[i].pts <= t + 0.1 && t - samples[i].pts < 2) {
+    if (samples[i].pts <= t + 0.25 && t - samples[i].pts < 2) {
       boxes.value = samples[i].boxes
       return
     }
@@ -192,6 +207,7 @@ async function doIpeyeLogin() {
 // --- Stream ---
 function stopStream() {
   clearBoxes()
+  detectorStatus.value = ''
   disposeViewer?.()
   disposeViewer = null
   showingHD.value = false
@@ -223,13 +239,23 @@ function startStream() {
     high?.()
   }
   function startLow() {
+    detectorStatus.value = rtsp ? (camera.detector ? 'ожидаем результат' : 'выключен') : ''
     low = openCameraPlayer(videoRef.value, url, {
+      detectorState(state, sample) {
+        if (state !== 'result') clearBoxes()
+        else logDetections(camera.id, sample)
+        detectorStatus.value = state === 'busy' ? 'GPU занят' : state === 'unavailable' ? 'недоступен'
+          : sample.boxes.length ? `найдено: ${sample.boxes.length}` : 'объектов нет'
+        clearTimeout(detectionExpiry)
+        detectionExpiry = setTimeout(() => {
+          clearBoxes()
+          detectorStatus.value = 'нет свежих данных'
+        }, 8000)
+      },
       detections(sample) {
         samples.push(sample)
         if (samples.length > 8) samples.shift()
         syncBoxes()
-        clearTimeout(detectionExpiry)
-        detectionExpiry = setTimeout(clearBoxes, 2500)
       },
       ready() {
         streamError.value = streamStatus.value = ''
@@ -604,7 +630,7 @@ function doIpeyeLogout() {
       </div>
 
       <q-card v-else dark class="section-card camera-card">
-        <q-card-section class="q-pa-none">
+        <q-card-section class="q-pa-none" :class="{ 'viewer-with-log': cameraMode === 'rtsp' }">
           <div ref="viewportRef" class="video-viewport" :style="{ cursor: viewportCursor }"
                @touchstart="onTouchStart"
                @touchmove="onTouchMove"
@@ -618,7 +644,7 @@ function doIpeyeLogout() {
 
             <div class="video-track" :style="{ transform: `translateX(${swipeOffset}px)` }">
               <video ref="videoRef" autoplay muted playsinline disableRemotePlayback
-                     @timeupdate="syncBoxes"
+                     @timeupdate="syncBoxes" @loadeddata="syncBoxes" @seeked="syncBoxes" @resize="syncBoxes"
                      class="video-el" :class="{ standby: showingHD }" :style="zoomStyle" />
               <video v-if="cameraMode === 'rtsp'" ref="hdVideoRef" autoplay muted playsinline disableRemotePlayback
                      class="video-el" :class="{ standby: !showingHD }" :style="zoomStyle" />
@@ -640,6 +666,7 @@ function doIpeyeLogout() {
               <div class="ctrl-name-area">
                 <span v-if="zoomScale > 1" class="zoom-pill">{{ zoomScale.toFixed(1) }}x</span>
                 <span class="ctrl-name">{{ currentCameraName }}</span>
+                <span v-if="detectorStatus && !showingHD" class="zoom-pill">YOLO: {{ detectorStatus }}</span>
               </div>
               <div class="ctrl-actions">
                 <button v-if="zoomScale > 1" class="ctrl-btn" @click.stop="resetZoom" title="Сбросить зум">
@@ -677,6 +704,16 @@ function doIpeyeLogout() {
               <q-btn outline dense color="primary" no-caps label="Повторить" icon="refresh" @click="startStream" />
             </div>
           </div>
+          <aside v-if="cameraMode === 'rtsp'" class="detection-log" aria-label="Журнал распознавания">
+            <h3>Журнал распознавания</h3>
+            <p v-if="!detectionLog.length">Обнаружений пока нет</p>
+            <table v-else>
+              <thead><tr><th>Время</th><th>Объект</th><th>Уверенность</th></tr></thead>
+              <tbody><tr v-for="row in detectionLog" :key="row.id">
+                <td>{{ row.time }}</td><td>{{ row.label }}</td><td>{{ row.probability }}</td>
+              </tr></tbody>
+            </table>
+          </aside>
         </q-card-section>
       </q-card>
 
@@ -782,6 +819,17 @@ function doIpeyeLogout() {
 }
 
 .video-el.standby { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.viewer-with-log { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, 30%); align-items: start; }
+.detection-log { padding: 10px 12px; max-height: 330px; overflow: auto; font-size: 12px; }
+.detection-log h3 { margin: 0 0 8px; font-size: 14px; line-height: 1.4; }
+.detection-log p, .detection-log th { color: #aaa; }
+.detection-log table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.detection-log th, .detection-log td { padding: 4px 2px; text-align: left; }
+.detection-log td:last-child, .detection-log th:last-child { text-align: right; }
+@media (max-width: 760px) {
+  .viewer-with-log { grid-template-columns: minmax(0, 1fr); }
+  .detection-log { max-height: 180px; }
+}
 .object-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
 /* --- Top controls --- */
