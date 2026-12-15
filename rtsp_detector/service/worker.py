@@ -22,9 +22,9 @@ class GPU:
                 and self.nv.nvmlDeviceGetMemoryInfo(self.handle).free >= 1024**3)
 
 
-def infer(data, device, model, size, confidence, owner):
+def infer(data, device, model, size, confidence, owner, guard_gpu):
     from inference import detect
-    if device == "cuda:0" and owner is None:
+    if guard_gpu and owner is None:
         # Check again after cold imports. NVML reports host PIDs even when
         # Python runs inside a PID namespace. Identify our single new context.
         import torch
@@ -52,7 +52,10 @@ class DetectorServer(HTTPServer):
             raise ValueError("YOLO_IMGSZ must be 160..1280 in steps of 32")
         if self.device not in ("cpu", "cuda:0"):
             raise ValueError("Expected cpu or cuda:0")
-        self.gpu = GPU() if self.device == "cuda:0" else None
+        yield_if_busy = os.getenv("YOLO_YIELD_IF_BUSY", "true").strip().lower()
+        if yield_if_busy not in ("true", "false"):
+            raise ValueError("YOLO_YIELD_IF_BUSY must be true or false")
+        self.gpu = GPU() if self.device == "cuda:0" and yield_if_busy == "true" else None
         self.pool = self.owner = None
         self.last_request = 0
         super().__init__(address, Handler)
@@ -79,7 +82,7 @@ class DetectorServer(HTTPServer):
                 return None
             if self.pool is None:
                 self.pool = multiprocessing.get_context("spawn").Pool(1)
-            args = (data, self.device, self.model, self.size, self.confidence, self.owner)
+            args = (data, self.device, self.model, self.size, self.confidence, self.owner, self.gpu is not None)
             job = self.pool.apply_async(infer, args)
             deadline = time.monotonic() + 90
             while not job.ready():
@@ -139,5 +142,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.nice(10)
     with DetectorServer(("0.0.0.0", 8080)) as server:
-        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}, conf={server.confidence}", flush=True)
+        policy = ("yield" if server.gpu else "shared") if server.device == "cuda:0" else "n/a"
+        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}, conf={server.confidence}, gpu_policy={policy}", flush=True)
         server.serve_forever()

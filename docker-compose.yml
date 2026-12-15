@@ -54,6 +54,7 @@ services:
       YOLO_MODEL: "${YOLO_MODEL:-yolo11n.pt}"
       YOLO_IMGSZ: "${YOLO_IMGSZ:-320}"
       YOLO_CONF: "${YOLO_CONF:-0.35}"
+      YOLO_YIELD_IF_BUSY: "${YOLO_YIELD_IF_BUSY:-true}"
     volumes:
       - yolo_models:/models
     restart: unless-stopped
