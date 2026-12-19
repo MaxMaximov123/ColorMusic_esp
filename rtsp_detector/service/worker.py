@@ -120,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/detect":
             return self.send_error(404)
         size = int(self.headers.get("Content-Length", 0))
-        if not 0 < size <= 5 * 1024 * 1024:
+        if not 0 < size <= 16 * 1024 * 1024:
             return self.send_error(413)
         try:
             result = self.server.sample(self.rfile.read(size))

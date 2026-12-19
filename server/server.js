@@ -218,7 +218,10 @@ class RtspStream {
     this.fragChunks = [];
     this.fragLength = 0;
     this.pendingMoof = null;
+    this.gopFragments = [];
+    this.gopBytes = 0;
     this.latestFragment = null;
+    this.latestSeq = null;
     this.stallTimer = null;
   }
 
@@ -229,7 +232,10 @@ class RtspStream {
     this.codec = null;
     this._resetFragBuffer();
     this.pendingMoof = null;
+    this.gopFragments = [];
+    this.gopBytes = 0;
     this.latestFragment = null;
+    this.latestSeq = null;
     this._clearStallTimer();
 
     const args = [
@@ -255,11 +261,12 @@ class RtspStream {
 
     let buf = Buffer.alloc(0);
     let parseOffset = 0;
+    let initParsed = false;
 
     this.ffmpeg.stdout.on('data', (chunk) => {
       this._resetStallTimer(this.ready ? 30000 : 180000);
 
-      if (this.ready) {
+      if (initParsed) {
         this._accumulateAndBroadcast(chunk);
         return;
       }
@@ -275,16 +282,11 @@ class RtspStream {
         if (boxType === 'moof') {
           this.initSegment = Buffer.from(buf.slice(0, parseOffset));
           this.codec = this._parseCodec(this.initSegment);
-          this.ready = true;
-          this.restartDelay = 1000;
-          console.log(`[rtsp] ${this.camera.id}: ready, codec=${this.codec}, init=${this.initSegment.length}b`);
-
+          initParsed = true;
+          // The first fragments may start mid-GOP. Wait for a keyframe before
+          // exposing the stream as ready so MSE and YOLO always start on an IDR.
           const remaining = Buffer.from(buf.slice(parseOffset));
           buf = null;
-
-          for (const ws of this.clients) {
-            if (ws.readyState === 1) this._sendInit(ws);
-          }
           this._accumulateAndBroadcast(remaining);
           return;
         }
@@ -304,7 +306,10 @@ class RtspStream {
       this.initSegment = null;
       this._resetFragBuffer();
       this.pendingMoof = null;
+      this.gopFragments = [];
+      this.gopBytes = 0;
       this.latestFragment = null;
+      this.latestSeq = null;
       this._clearStallTimer();
 
       console.log(`[rtsp] ${this.camera.id}: ffmpeg exited (code ${code}), was${wasReady ? '' : ' not'} streaming`);
@@ -414,9 +419,65 @@ class RtspStream {
       } else if (boxType === 'mdat' && this.pendingMoof) {
         const fragment = Buffer.concat([this.pendingMoof, box]);
         this.pendingMoof = null;
-        this.latestFragment = fragment;
+        const keyframe = this._isKeyframeMdat(box);
+        const seq = this._fragmentSeq(fragment);
+        if (!this.ready) {
+          if (!keyframe) continue;
+          this.ready = true;
+          this.restartDelay = 1000;
+          this._rememberGop(fragment, true, seq);
+          console.log(`[rtsp] ${this.camera.id}: ready, codec=${this.codec}, init=${this.initSegment.length}b, keyframe seq=${seq}`);
+          for (const ws of this.clients) {
+            if (ws.readyState === 1) this._sendInit(ws);
+          }
+          continue;
+        }
+        this._rememberGop(fragment, keyframe, seq);
         this.broadcast(fragment);
       }
+    }
+  }
+
+  _fragmentSeq(fragment) {
+    return fragment.length >= 24 && fragment.toString('ascii', 12, 16) === 'mfhd'
+      ? fragment.readUInt32BE(20) : null;
+  }
+
+  _isKeyframeMdat(box) {
+    // H.264 in MP4 stores length-prefixed NAL units. Skip AUD/SPS/PPS/SEI and
+    // check whether the first VCL NAL unit is an IDR slice.
+    let pos = 8;
+    for (let i = 0; i < 16 && pos + 5 <= box.length; i++) {
+      const size = box.readUInt32BE(pos);
+      if (size < 1 || pos + 4 + size > box.length) return false;
+      const type = box[pos + 4] & 0x1f;
+      if (type === 5) return true;
+      if (type >= 1 && type <= 4) return false;
+      if (![6, 7, 8, 9, 10, 11, 12].includes(type)) return false;
+      pos += 4 + size;
+    }
+    return false;
+  }
+
+  _rememberGop(fragment, keyframe, seq) {
+    if (keyframe) {
+      this.gopFragments = [fragment];
+      this.gopBytes = fragment.length;
+      // The detector samples a keyframe-starting fragment only, so PyAV can
+      // decode it independently and we don't re-decode a whole GOP every 0.5s.
+      this.latestFragment = fragment;
+      this.latestSeq = seq;
+      return;
+    }
+    if (!this.gopFragments.length) return;
+    this.gopFragments.push(fragment);
+    this.gopBytes += fragment.length;
+    if (this.gopBytes > 16 * 1024 * 1024) {
+      console.warn(`[rtsp] ${this.camera.id}: GOP cache overflow, waiting for next keyframe`);
+      this.gopFragments = [];
+      this.gopBytes = 0;
+      this.latestFragment = null;
+      this.latestSeq = null;
     }
   }
 
@@ -428,8 +489,10 @@ class RtspStream {
     codecBuf.write(this.codec, 1);
     ws.send(codecBuf, { binary: true });
     ws.send(this.initSegment, { binary: true });
-    if (this.latestFragment) {
-      ws.send(this.latestFragment, { binary: true });
+    // Send the whole current GOP from its keyframe, not just the last 0.5s
+    // fragment: MSE cannot decode a mid-GOP continuation fragment on join.
+    for (const fragment of this.gopFragments) {
+      if (ws.readyState === 1) ws.send(fragment, { binary: true });
     }
   }
 
@@ -462,6 +525,9 @@ class RtspStream {
   stop() {
     this.stopped = true;
     this.ready = false;
+    this.gopFragments = [];
+    this.gopBytes = 0;
+    this.latestSeq = null;
     this.latestFragment = this.initSegment = this.pendingMoof = null;
     this._resetFragBuffer();
     this._clearStallTimer();
@@ -626,7 +692,7 @@ function startDetector(sources) {
         stream.start();
         console.log(`[yolo] ${stream.camera.id}: started for viewer`);
       }
-      const { latestFragment, initSegment } = stream;
+      const { latestFragment, initSegment, latestSeq } = stream;
       if (!latestFragment || !initSegment || sampled.has(latestFragment)) continue;
       sampled.add(latestFragment);
       try {
@@ -644,10 +710,7 @@ function startDetector(sources) {
         const { pts, boxes } = await res.json();
         if (detectorStopped) return;
         if (stream.initSegment === initSegment && Number.isFinite(pts) && Array.isArray(boxes)) {
-          // mfhd contains the fragment sequence number at offset 20.
-          const seq = latestFragment.length >= 24 && latestFragment.toString('ascii', 12, 16) === 'mfhd'
-            ? latestFragment.readUInt32BE(20) : null;
-          sendDetections(source, { detectedAt: Date.now(), seq, pts, boxes });
+          sendDetections(source, { detectedAt: Date.now(), seq: latestSeq, pts, boxes });
         }
         nextDelay = interval;
       } catch (err) {
