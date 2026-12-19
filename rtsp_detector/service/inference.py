@@ -9,11 +9,13 @@ from ultralytics import YOLO
 model = None
 
 
-def detect(data, device, model_path, imgsz, confidence):
+def detect(data, device, model_path, imgsz, confidence, max_det=40):
     global model
     if model is None:
         torch.set_num_threads(1)
         cv2.setNumThreads(1)
+        if device.startswith("cuda"):
+            torch.backends.cudnn.benchmark = True
         model = YOLO(model_path, task="detect")
     with av.open(io.BytesIO(data), format="mp4") as clip:
         clip.streams.video[0].thread_count = 1
@@ -24,7 +26,7 @@ def detect(data, device, model_path, imgsz, confidence):
             raise ValueError("No timestamped frame")
         pts = float(last.pts * last.time_base)
         image = last.to_ndarray(format="bgr24")
-    result = model.predict(image, imgsz=imgsz, conf=confidence, max_det=40, batch=1,
+    result = model.predict(image, imgsz=imgsz, conf=confidence, max_det=max_det, batch=1,
                            device=device, half=device.startswith("cuda"), verbose=False)[0]
     boxes = [{"xyxy": xyxy, "label": result.names[int(cls)], "confidence": round(conf, 4)}
              for xyxy, cls, conf in zip(result.boxes.xyxyn.tolist(), result.boxes.cls.tolist(),

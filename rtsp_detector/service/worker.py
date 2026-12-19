@@ -22,7 +22,7 @@ class GPU:
                 and self.nv.nvmlDeviceGetMemoryInfo(self.handle).free >= 1024**3)
 
 
-def infer(data, device, model, size, confidence, owner, guard_gpu):
+def infer(data, device, model, size, confidence, max_det, owner, guard_gpu):
     from inference import detect
     if guard_gpu and owner is None:
         # Check again after cold imports. NVML reports host PIDs even when
@@ -37,7 +37,7 @@ def infer(data, device, model, size, confidence, owner, guard_gpu):
         if len(pids) != 1:
             return None, None
         owner = pids.pop()
-    return owner, detect(data, device, model, size, confidence)
+    return owner, detect(data, device, model, size, confidence, max_det)
 
 
 class DetectorServer(HTTPServer):
@@ -46,8 +46,11 @@ class DetectorServer(HTTPServer):
         self.model = os.getenv("YOLO_MODEL", "yolo11n.pt")
         self.size = int(os.getenv("YOLO_IMGSZ", "320"))
         self.confidence = float(os.getenv("YOLO_CONF", "0.35"))
+        self.max_det = int(os.getenv("YOLO_MAX_DET", "40"))
         if not 0 <= self.confidence <= 1:
             raise ValueError("YOLO_CONF must be between 0 and 1")
+        if not 1 <= self.max_det <= 1000:
+            raise ValueError("YOLO_MAX_DET must be between 1 and 1000")
         if self.size not in range(160, 1281, 32):
             raise ValueError("YOLO_IMGSZ must be 160..1280 in steps of 32")
         if self.device not in ("cpu", "cuda:0"):
@@ -82,9 +85,10 @@ class DetectorServer(HTTPServer):
                 return None
             if self.pool is None:
                 self.pool = multiprocessing.get_context("spawn").Pool(1)
-            args = (data, self.device, self.model, self.size, self.confidence, self.owner, self.gpu is not None)
+            args = (data, self.device, self.model, self.size, self.confidence, self.max_det,
+                    self.owner, self.gpu is not None)
             job = self.pool.apply_async(infer, args)
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + 180
             while not job.ready():
                 job.wait(0.5)
                 if self.gpu:
@@ -143,5 +147,5 @@ if __name__ == "__main__":
     os.nice(10)
     with DetectorServer(("0.0.0.0", 8080)) as server:
         policy = ("yield" if server.gpu else "shared") if server.device == "cuda:0" else "n/a"
-        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}, conf={server.confidence}, gpu_policy={policy}", flush=True)
+        print(f"YOLO ready (on demand): {server.model}, {server.size}px, {server.device}, conf={server.confidence}, max_det={server.max_det}, gpu_policy={policy}", flush=True)
         server.serve_forever()

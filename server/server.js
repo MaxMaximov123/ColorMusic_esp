@@ -20,7 +20,10 @@ const ADMIN_PASS = process.env.ADMIN_PASS || 'admin';
 
 const RTSP_CAMERAS = [];
 const HD_ENABLED = process.env.RTSP_HD_ENABLED === 'true';
+const HD_PRELOAD = HD_ENABLED && process.env.RTSP_HD_PRELOAD === 'true';
 const YOLO_ENABLED = (process.env.COMPOSE_PROFILES || '').split(',').some(p => p.trim() === 'yolo');
+const YOLO_SOURCE = process.env.YOLO_SOURCE === 'main' ? 'main' : 'preview';
+const YOLO_ALWAYS_ON = process.env.YOLO_ALWAYS_ON === 'true';
 for (let i = 1; i <= 10; i++) {
   const camUrl = process.env[`RTSP_CAM${i}_URL`];
   if (camUrl) {
@@ -29,6 +32,7 @@ for (let i = 1; i <= 10; i++) {
       name: process.env[`RTSP_CAM${i}_NAME`] || `Камера ${i}`,
       url: process.env[`RTSP_CAM${i}_LOW_URL`] || camUrl.replace(/^(rtsp:\/\/[^?#]+\/\d+)0(?=[?#]|$)/i, (_, prefix) => prefix + '1'),
       highUrl: process.env[`RTSP_CAM${i}_HIGH_URL`] || camUrl.replace(/^(rtsp:\/\/[^?#]+\/\d+)1(?=[?#]|$)/i, (_, prefix) => prefix + '0'),
+      detectUrl: process.env[`RTSP_CAM${i}_DETECT_URL`] || undefined,
     });
   }
 }
@@ -207,7 +211,8 @@ class RtspStream {
     this.restartTimer = null;
     this.restartDelay = 1000;
     this.stopped = false;
-    this.fragBuf = Buffer.alloc(0);
+    this.fragChunks = [];
+    this.fragLength = 0;
     this.pendingMoof = null;
     this.latestFragment = null;
     this.stallTimer = null;
@@ -218,7 +223,7 @@ class RtspStream {
     this.ready = false;
     this.initSegment = null;
     this.codec = null;
-    this.fragBuf = Buffer.alloc(0);
+    this._resetFragBuffer();
     this.pendingMoof = null;
     this.latestFragment = null;
     this._clearStallTimer();
@@ -288,7 +293,7 @@ class RtspStream {
       const wasReady = this.ready;
       this.ready = false;
       this.initSegment = null;
-      this.fragBuf = Buffer.alloc(0);
+      this._resetFragBuffer();
       this.pendingMoof = null;
       this.latestFragment = null;
       this._clearStallTimer();
@@ -338,28 +343,62 @@ class RtspStream {
     return 'avc1.640028';
   }
 
-  _accumulateAndBroadcast(chunk) {
-    this.fragBuf = Buffer.concat([this.fragBuf, chunk]);
+  _resetFragBuffer() {
+    this.fragChunks = [];
+    this.fragLength = 0;
+  }
 
-    if (this.fragBuf.length > 4 * 1024 * 1024) {
-      console.warn(`[rtsp] ${this.camera.id}: fragBuf overflow (${this.fragBuf.length}b), resetting`);
-      this.fragBuf = Buffer.alloc(0);
+  _copyFragPrefix(length) {
+    const out = Buffer.allocUnsafe(length);
+    let offset = 0;
+    for (const chunk of this.fragChunks) {
+      const take = Math.min(chunk.length, length - offset);
+      chunk.copy(out, offset, 0, take);
+      offset += take;
+      if (offset === length) break;
+    }
+    return out;
+  }
+
+  _takeFragBytes(length) {
+    const out = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const chunk = this.fragChunks[0];
+      const take = Math.min(chunk.length, length - offset);
+      chunk.copy(out, offset, 0, take);
+      offset += take;
+      if (take === chunk.length) this.fragChunks.shift();
+      else this.fragChunks[0] = chunk.subarray(take);
+    }
+    this.fragLength -= length;
+    return out;
+  }
+
+  _accumulateAndBroadcast(chunk) {
+    // Keep incoming chunks in a queue and allocate each MP4 box once. The old
+    // Buffer.concat on every chunk copied a whole HD keyframe repeatedly.
+    if (this.fragLength + chunk.length > 16 * 1024 * 1024) {
+      console.warn(`[rtsp] ${this.camera.id}: fragment buffer overflow, resetting`);
+      this._resetFragBuffer();
       this.pendingMoof = null;
       return;
     }
+    this.fragChunks.push(chunk);
+    this.fragLength += chunk.length;
 
-    while (this.fragBuf.length >= 8) {
-      const boxSize = this.fragBuf.readUInt32BE(0);
+    while (this.fragLength >= 8) {
+      const header = this._copyFragPrefix(8);
+      const boxSize = header.readUInt32BE(0);
       if (boxSize < 8 || boxSize > 50 * 1024 * 1024) {
-        this.fragBuf = Buffer.alloc(0);
+        this._resetFragBuffer();
         this.pendingMoof = null;
         break;
       }
-      if (this.fragBuf.length < boxSize) break;
+      if (this.fragLength < boxSize) break;
 
-      const boxType = this.fragBuf.toString('ascii', 4, 8);
-      const box = Buffer.from(this.fragBuf.slice(0, boxSize));
-      this.fragBuf = this.fragBuf.slice(boxSize);
+      const boxType = header.toString('ascii', 4, 8);
+      const box = this._takeFragBytes(boxSize);
 
       if (boxType === 'moof') {
         this.pendingMoof = box;
@@ -415,7 +454,7 @@ class RtspStream {
     this.stopped = true;
     this.ready = false;
     this.latestFragment = this.initSegment = this.pendingMoof = null;
-    this.fragBuf = Buffer.alloc(0);
+    this._resetFragBuffer();
     this._clearStallTimer();
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     if (this.ffmpeg) {
@@ -454,72 +493,167 @@ class RtspStream {
 
 const rtspStreams = new Map();
 const highStreams = new Map();
+const detectStreams = new Map();
+const detectorSources = [];
 
 function initRtspRelay() {
   if (RTSP_CAMERAS.length === 0) return;
-  console.log(`[rtsp] starting relay for ${RTSP_CAMERAS.length} camera(s)`);
+  console.log(`[rtsp] starting relay for ${RTSP_CAMERAS.length} camera(s)`
+    + (HD_ENABLED ? (HD_PRELOAD ? ', preloading HD streams' : ', HD on demand') : ''));
   for (const cam of RTSP_CAMERAS) {
     const stream = new RtspStream(cam);
     rtspStreams.set(cam.id, stream);
-    if (HD_ENABLED && !YOLO_ENABLED && cam.highUrl !== cam.url) {
-      highStreams.set(cam.id, new RtspStream({ ...cam, id: `${cam.id}/HD`, url: cam.highUrl }));
+    let high = null;
+    if (HD_ENABLED && cam.highUrl !== cam.url) {
+      high = new RtspStream({ ...cam, id: `${cam.id}/HD`, url: cam.highUrl });
+      highStreams.set(cam.id, high);
     }
+    let detect = stream;
+    let dedicated = false;
+    if (YOLO_ENABLED && YOLO_SOURCE === 'main') {
+      const explicit = cam.detectUrl;
+      if (HD_PRELOAD && high && (!explicit || explicit === cam.highUrl)) {
+        // The preloaded HD stream is already running: sample it directly
+        // instead of opening a duplicate connection to the recorder.
+        detect = high;
+      } else if (explicit && explicit !== cam.url) {
+        detect = new RtspStream({ ...cam, id: `${cam.id}/DETECT`, url: explicit });
+        detectStreams.set(cam.id, detect);
+        dedicated = true;
+      } else if (cam.highUrl && cam.highUrl !== cam.url) {
+        detect = new RtspStream({ ...cam, id: `${cam.id}/DETECT`, url: cam.highUrl });
+        detectStreams.set(cam.id, detect);
+        dedicated = true;
+      }
+    }
+    detectorSources.push({ view: stream, hd: high, detect, dedicated });
     stream.start();
+    if (high && HD_PRELOAD) high.start();
   }
-  if (YOLO_ENABLED) startDetector([...rtspStreams.values()]);
+  if (YOLO_ENABLED) {
+    const shared = detectorSources.filter(s => s.hd && s.detect === s.hd).length;
+    console.log(`[yolo] source=${YOLO_SOURCE}, separate detect streams=${detectStreams.size}, shared HD=${shared}, always_on=${YOLO_ALWAYS_ON}`);
+    startDetector(detectorSources);
+  }
 }
 
-// Sample the already cached, keyframe-aligned preview GOPs, round-robin.
+// Sample cached, keyframe-aligned GOPs, round-robin.
 // One inference in flight across all cameras; never queue work in the relay.
 let detectorTimer;
-function sendDetectorEvent(stream, event) {
-  const message = JSON.stringify(event);
-  for (const ws of stream.clients) {
-    // Let small metadata messages follow queued video on a slow uplink.
-    if (ws.readyState === 1 && ws._rtspInitSent && ws.bufferedAmount <= 2 * 1024 * 1024) ws.send(message);
-  }
+let detectorStopped = false;
+
+function hasViewers(source) {
+  return source.view.clients.size > 0 || !!(source.hd && source.hd.clients.size);
 }
 
-function startDetector(streams) {
-  let next = 0, busy = false, lastWarning = 0;
-  const interval = Number(process.env.YOLO_INTERVAL_MS) || 1000;
+function detectorClients(source) {
+  const clients = new Set(source.view.clients);
+  if (source.hd) for (const ws of source.hd.clients) clients.add(ws);
+  return clients;
+}
+
+function sendDetectorMessage(ws, message) {
+  // Let small metadata messages follow queued video on a slow uplink.
+  if (ws.readyState === 1 && ws._rtspInitSent && ws.bufferedAmount <= 2 * 1024 * 1024) ws.send(message);
+}
+
+function sendDetectorState(source, state) {
+  const message = JSON.stringify({ type: 'detectorState', state });
+  for (const ws of detectorClients(source)) sendDetectorMessage(ws, message);
+}
+
+function sendDetections(source, { detectedAt, seq, pts, boxes }) {
+  // Align boxes with frames only where the detector samples that same stream.
+  // A preview or HD viewer of a different timeline gets the latest boxes with
+  // a short TTL instead of a frame-locked association.
+  const send = (stream, aligned) => {
+    if (!stream.clients.size) return;
+    const message = JSON.stringify({
+      type: 'detections', detectedAt, boxes,
+      seq: aligned ? seq : null,
+      pts: aligned ? pts : null,
+    });
+    for (const ws of stream.clients) sendDetectorMessage(ws, message);
+  };
+  send(source.view, source.detect === source.view);
+  if (source.hd && source.hd !== source.view) send(source.hd, source.detect === source.hd);
+}
+
+function releaseDetectSource(source) {
+  if (!source.dedicated || !source.detect.ffmpeg) return;
+  source.detect.stop();
+  console.log(`[yolo] ${source.detect.camera.id}: stopped (no viewers)`);
+}
+
+function startDetector(sources) {
+  let next = 0, lastWarning = 0;
+  const rawInterval = process.env.YOLO_INTERVAL_MS;
+  const parsedInterval = rawInterval === undefined || rawInterval === '' ? 1000 : Number(rawInterval);
+  const interval = Number.isFinite(parsedInterval) ? Math.max(0, Math.min(60000, parsedInterval)) : 1000;
+  const idleDelay = Math.max(100, interval);
   const sampled = new WeakSet();
-  detectorTimer = setInterval(async () => {
-    if (busy) return;
-    for (let i = 0; i < streams.length; i++) {
-      const stream = streams[next++ % streams.length];
-      if (!stream.clients.size) continue;
+  detectorStopped = false;
+
+  async function tick() {
+    if (detectorStopped) return;
+    let nextDelay = idleDelay;
+    for (let i = 0; i < sources.length; i++) {
+      const source = sources[next++ % sources.length];
+      if (!YOLO_ALWAYS_ON && !hasViewers(source)) {
+        if (source.dedicated && source.detect.ffmpeg && !source.stopTimer) {
+          source.stopTimer = setTimeout(() => {
+            source.stopTimer = null;
+            if (!YOLO_ALWAYS_ON && !hasViewers(source)) releaseDetectSource(source);
+          }, 15000);
+        }
+        continue;
+      }
+      if (source.stopTimer) { clearTimeout(source.stopTimer); source.stopTimer = null; }
+      const stream = source.detect;
+      if (source.dedicated && !stream.ffmpeg && !stream.restartTimer) {
+        stream.stopped = false;
+        stream.restartDelay = 1000;
+        stream.start();
+        console.log(`[yolo] ${stream.camera.id}: started for viewer`);
+      }
       const { latestFragment, initSegment } = stream;
       if (!latestFragment || !initSegment || sampled.has(latestFragment)) continue;
-      busy = true;
       sampled.add(latestFragment);
       try {
         const res = await fetch('http://yolo:8080/detect', {
           method: 'POST', body: Buffer.concat([initSegment, latestFragment]),
-          signal: AbortSignal.timeout(95000), // first sample may load/download weights
+          signal: AbortSignal.timeout(190000), // first sample may download/load weights
         });
+        if (detectorStopped) return;
         if (res.status === 204) {
-          if (stream.initSegment === initSegment) sendDetectorEvent(stream, { type: 'detectorState', state: 'busy' });
+          if (stream.initSegment === initSegment) sendDetectorState(source, 'busy');
+          nextDelay = Math.max(interval, 250);
           break;
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const { pts, boxes } = await res.json();
+        if (detectorStopped) return;
         if (stream.initSegment === initSegment && Number.isFinite(pts) && Array.isArray(boxes)) {
-          // FFmpeg starts each moof with mfhd, whose sequence_number is at offset 20.
+          // mfhd contains the fragment sequence number at offset 20.
           const seq = latestFragment.length >= 24 && latestFragment.toString('ascii', 12, 16) === 'mfhd'
             ? latestFragment.readUInt32BE(20) : null;
-          sendDetectorEvent(stream, { type: 'detections', detectedAt: Date.now(), seq, pts, boxes });
+          sendDetections(source, { detectedAt: Date.now(), seq, pts, boxes });
         }
+        nextDelay = interval;
       } catch (err) {
-        if (stream.initSegment === initSegment) sendDetectorEvent(stream, { type: 'detectorState', state: 'unavailable' });
+        if (detectorStopped) return;
+        if (stream.initSegment === initSegment) sendDetectorState(source, 'unavailable');
         if (Date.now() - lastWarning > 30000) {
           console.warn(`[yolo] detector unavailable: ${err.message}`);
           lastWarning = Date.now();
         }
-      } finally { busy = false; }
+        nextDelay = Math.max(interval, 1000);
+      }
       break;
     }
-  }, Math.max(250, Math.min(60000, interval)));
+    if (!detectorStopped) detectorTimer = setTimeout(tick, nextDelay);
+  }
+  detectorTimer = setTimeout(tick, 0);
 }
 
 app.get('/api/cameras', authMiddleware, (req, res) => {
@@ -550,8 +684,12 @@ app.post('/api/cameras/restart', authMiddleware, async (req, res) => {
     send({ event: 'restarting', id, name: cam.name, done, total });
     console.log(`[rtsp] restart: ${id} (${done + 1}/${total})`);
     // Viewers fall back to preview and request HD again on demand.
-    for (const ws of highStreams.get(id)?.clients || []) ws.close(1012, 'Camera restart');
-    await stream.restart();
+    const high = highStreams.get(id);
+    for (const ws of high?.clients || []) ws.close(1012, 'Camera restart');
+    detectStreams.get(id)?.stop();
+    const restarts = [stream.restart()];
+    if (high && HD_PRELOAD) restarts.push(high.restart());
+    await Promise.all(restarts);
     done++;
     send({ event: 'connected', id, name: cam.name, done, total });
   }
@@ -1086,7 +1224,7 @@ wssRtsp.on('connection', (ws, req) => {
   }
 
   console.log(`[rtsp-ws] client connected to ${camera} (${stream.clients.size + 1} viewers)`);
-  if (hd && !stream.clients.size) {
+  if (hd && !stream.clients.size && !stream.ffmpeg && !stream.restartTimer) {
     stream.stopped = false;
     stream.restartDelay = 1000;
     stream.start();
@@ -1096,7 +1234,7 @@ wssRtsp.on('connection', (ws, req) => {
   const leave = () => {
     if (!stream.clients.has(ws)) return;
     stream.removeClient(ws);
-    if (hd && !stream.clients.size) stream.stop();
+    if (hd && !stream.clients.size && !HD_PRELOAD) stream.stop();
     console.log(`[rtsp-ws] client left ${camera} (${stream.clients.size} viewers)`);
   };
   ws.on('close', leave);
@@ -1129,10 +1267,15 @@ const pingTimer = setInterval(() => {
 }, 30_000);
 
 server.on('close', () => {
+  detectorStopped = true;
   clearInterval(pingTimer);
-  clearInterval(detectorTimer);
+  clearTimeout(detectorTimer);
+  for (const source of detectorSources) {
+    if (source.stopTimer) { clearTimeout(source.stopTimer); source.stopTimer = null; }
+  }
   for (const stream of rtspStreams.values()) stream.stop();
   for (const stream of highStreams.values()) stream.stop();
+  for (const stream of detectStreams.values()) stream.stop();
 });
 
 // ── Start ──

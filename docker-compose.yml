@@ -35,14 +35,17 @@ services:
     environment:
       NODE_OPTIONS: "--max-old-space-size=256"
       COMPOSE_PROFILES: "${COMPOSE_PROFILES:-}"
+      YOLO_SOURCE: "${YOLO_SOURCE:-preview}"
+      RTSP_HD_PRELOAD: "${RTSP_HD_PRELOAD:-false}"
+      YOLO_ALWAYS_ON: "${YOLO_ALWAYS_ON:-false}"
     depends_on:
       - postgres
     restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: "1.0"
-          memory: 384M
+          cpus: "2.0"
+          memory: 512M
 
   yolo:
     profiles: ["yolo"]
@@ -54,6 +57,7 @@ services:
       YOLO_MODEL: "${YOLO_MODEL:-yolo11n.pt}"
       YOLO_IMGSZ: "${YOLO_IMGSZ:-320}"
       YOLO_CONF: "${YOLO_CONF:-0.35}"
+      YOLO_MAX_DET: "${YOLO_MAX_DET:-40}"
       YOLO_YIELD_IF_BUSY: "${YOLO_YIELD_IF_BUSY:-true}"
     volumes:
       - yolo_models:/models
@@ -61,8 +65,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.5"
-          memory: 1536M
+          cpus: "2.0"
+          memory: 4G
 
 volumes:
   pgdata:

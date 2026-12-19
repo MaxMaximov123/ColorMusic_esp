@@ -44,11 +44,25 @@ function logDetections(cameraId, { boxes, detectedAt }) {
 }
 const frameAspect = ref(16 / 9)
 let samples = [], detectionExpiry
+let latestTimeless = null
+
+function activeVideo() {
+  return showingHD.value ? hdVideoRef.value : videoRef.value
+}
 
 function syncBoxes() {
-  const video = videoRef.value
-  if (!video?.videoHeight || !samples.length) return
+  const video = activeVideo()
+  if (latestTimeless) {
+    if (Date.now() - latestTimeless.at < 5000) {
+      if (video?.videoHeight) frameAspect.value = video.videoWidth / video.videoHeight
+      boxes.value = latestTimeless.boxes
+      return
+    }
+    latestTimeless = null
+  }
+  if (!video?.videoHeight) return
   frameAspect.value = video.videoWidth / video.videoHeight
+  if (!samples.length) { boxes.value = []; return }
   const t = video.currentTime
   for (let i = samples.length - 1; i >= 0; i--) {
     if (samples[i].pts <= t + 0.25 && t - samples[i].pts < 2) {
@@ -62,6 +76,7 @@ function syncBoxes() {
 function clearBoxes() {
   clearTimeout(detectionExpiry)
   samples = []
+  latestTimeless = null
   boxes.value = []
 }
 
@@ -238,10 +253,10 @@ function startStream() {
     low?.()
     high?.()
   }
-  function startLow() {
-    detectorStatus.value = rtsp ? (camera.detector ? 'ожидаем результат' : 'выключен') : ''
-    low = openCameraPlayer(videoRef.value, url, {
+  function detectionHandlers(isActive) {
+    return {
       detectorState(state, sample) {
+        if (!isActive()) return
         if (state !== 'result') clearBoxes()
         else logDetections(camera.id, sample)
         detectorStatus.value = state === 'busy' ? 'GPU занят' : state === 'unavailable' ? 'недоступен'
@@ -253,10 +268,22 @@ function startStream() {
         }, 8000)
       },
       detections(sample) {
-        samples.push(sample)
-        if (samples.length > 8) samples.shift()
+        if (!isActive()) return
+        if (sample.pts == null) {
+          // Boxes from another stream/timeline: show the latest result briefly.
+          latestTimeless = { boxes: sample.boxes, at: Date.now() }
+        } else {
+          samples.push(sample)
+          if (samples.length > 8) samples.shift()
+        }
         syncBoxes()
-      },
+      }
+    }
+  }
+  function startLow() {
+    detectorStatus.value = rtsp ? (camera.detector ? 'ожидаем результат' : 'выключен') : ''
+    low = openCameraPlayer(videoRef.value, url, {
+      ...detectionHandlers(() => !showingHD.value),
       ready() {
         streamError.value = streamStatus.value = ''
       },
@@ -271,17 +298,21 @@ function startStream() {
   }
   function startHigh() {
     high = openCameraPlayer(hdVideoRef.value, url + '&quality=high', {
+      ...detectionHandlers(() => showingHD.value),
       ready() {
-        showingHD.value = true
         clearBoxes()
+        showingHD.value = true
+        detectorStatus.value = rtsp ? (camera.detector ? 'ожидаем результат' : 'выключен') : ''
         streamError.value = streamStatus.value = ''
         clearTimeout(lowRetry)
         low?.()
         low = null
+        syncBoxes()
       },
       failed() {
         if (showingHD.value) {
           showingHD.value = false
+          clearBoxes()
           startLow()
         }
         highRetry = setTimeout(startHigh, 30000)
@@ -647,8 +678,9 @@ function doIpeyeLogout() {
                      @timeupdate="syncBoxes" @loadeddata="syncBoxes" @seeked="syncBoxes" @resize="syncBoxes"
                      class="video-el" :class="{ standby: showingHD }" :style="zoomStyle" />
               <video v-if="cameraMode === 'rtsp'" ref="hdVideoRef" autoplay muted playsinline disableRemotePlayback
+                     @timeupdate="syncBoxes" @loadeddata="syncBoxes" @seeked="syncBoxes" @resize="syncBoxes"
                      class="video-el" :class="{ standby: !showingHD }" :style="zoomStyle" />
-              <svg v-if="boxes.length && !showingHD" class="object-overlay" aria-hidden="true"
+              <svg v-if="boxes.length" class="object-overlay" aria-hidden="true"
                    :viewBox="`0 0 ${frameAspect * 1000} 1000`" :style="zoomStyle">
                 <g v-for="({ xyxy: [x, y, right, bottom], label }, i) in boxes" :key="i">
                   <rect :x="x * frameAspect * 1000" :y="y * 1000"
@@ -679,7 +711,7 @@ function doIpeyeLogout() {
                   <span class="material-icons">logout</span>
                 </button>
               </div>
-              <span v-if="detectorStatus && !showingHD" class="detector-status">YOLO: {{ detectorStatus }}</span>
+              <span v-if="detectorStatus" class="detector-status">YOLO: {{ detectorStatus }}</span>
             </div>
 
             <!-- Bottom controls: dot indicators -->
@@ -706,7 +738,7 @@ function doIpeyeLogout() {
           </div>
           <aside v-if="cameraMode === 'rtsp'" class="detection-log" aria-label="Журнал распознавания">
             <h3>Журнал распознавания</h3>
-            <div v-if="detectorStatus && !showingHD" class="log-status">YOLO: {{ detectorStatus }}</div>
+            <div v-if="detectorStatus" class="log-status">YOLO: {{ detectorStatus }}</div>
             <p v-if="!detectionLog.length">Обнаружений пока нет</p>
             <table v-else>
               <thead><tr><th>Время</th><th>Объект</th><th>Уверенность</th></tr></thead>
