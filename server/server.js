@@ -24,6 +24,10 @@ const HD_PRELOAD = HD_ENABLED && process.env.RTSP_HD_PRELOAD === 'true';
 const YOLO_ENABLED = (process.env.COMPOSE_PROFILES || '').split(',').some(p => p.trim() === 'yolo');
 const YOLO_SOURCE = process.env.YOLO_SOURCE === 'main' ? 'main' : 'preview';
 const YOLO_ALWAYS_ON = process.env.YOLO_ALWAYS_ON === 'true';
+// In stress mode HD streams are already preloaded, so keeping a second preview
+// connection per camera open doubles the RTSP sessions on the recorder. Start
+// preview lazily for viewers instead (unless YOLO samples previews).
+const LOW_PRELOAD = !HD_PRELOAD || (YOLO_ENABLED && YOLO_SOURCE === 'preview');
 for (let i = 1; i <= 10; i++) {
   const camUrl = process.env[`RTSP_CAM${i}_URL`];
   if (camUrl) {
@@ -234,6 +238,11 @@ class RtspStream {
       '-i', this.camera.url,
       '-c:v', 'copy', '-an',
       '-f', 'mp4',
+      // Cut fragments every ~0.5s even inside a long GOP. Without this the mp4
+      // muxer flushes one whole fragment per keyframe (often every 2-4s), so
+      // the relay cannot deliver frames until the next keyframe arrives.
+      '-frag_duration', '500000',
+      '-min_frag_duration', '200000',
       '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
       '-flush_packets', '1',
       'pipe:1',
@@ -499,7 +508,8 @@ const detectorSources = [];
 function initRtspRelay() {
   if (RTSP_CAMERAS.length === 0) return;
   console.log(`[rtsp] starting relay for ${RTSP_CAMERAS.length} camera(s)`
-    + (HD_ENABLED ? (HD_PRELOAD ? ', preloading HD streams' : ', HD on demand') : ''));
+    + (HD_ENABLED ? (HD_PRELOAD ? ', preloading HD streams' : ', HD on demand') : '')
+    + (LOW_PRELOAD ? '' : ', preview on demand'));
   for (const cam of RTSP_CAMERAS) {
     const stream = new RtspStream(cam);
     rtspStreams.set(cam.id, stream);
@@ -527,7 +537,7 @@ function initRtspRelay() {
       }
     }
     detectorSources.push({ view: stream, hd: high, detect, dedicated });
-    stream.start();
+    if (LOW_PRELOAD) stream.start();
     if (high && HD_PRELOAD) high.start();
   }
   if (YOLO_ENABLED) {
@@ -659,7 +669,11 @@ function startDetector(sources) {
 app.get('/api/cameras', authMiddleware, (req, res) => {
   res.json(RTSP_CAMERAS.map(c => {
     const s = rtspStreams.get(c.id);
-    return { id: c.id, name: c.name, online: !!s?.ffmpeg, ready: !!s?.ready, hasHD: highStreams.has(c.id), detector: YOLO_ENABLED };
+    const hd = highStreams.get(c.id);
+    return {
+      id: c.id, name: c.name, online: !!(s?.ffmpeg || hd?.ffmpeg),
+      ready: !!s?.ready, hasHD: !!hd, hdPreloaded: HD_PRELOAD && !!hd, detector: YOLO_ENABLED,
+    };
   }));
 });
 
@@ -687,7 +701,8 @@ app.post('/api/cameras/restart', authMiddleware, async (req, res) => {
     const high = highStreams.get(id);
     for (const ws of high?.clients || []) ws.close(1012, 'Camera restart');
     detectStreams.get(id)?.stop();
-    const restarts = [stream.restart()];
+    const restarts = [];
+    if (LOW_PRELOAD || stream.clients.size) restarts.push(stream.restart());
     if (high && HD_PRELOAD) restarts.push(high.restart());
     await Promise.all(restarts);
     done++;
@@ -1224,7 +1239,8 @@ wssRtsp.on('connection', (ws, req) => {
   }
 
   console.log(`[rtsp-ws] client connected to ${camera} (${stream.clients.size + 1} viewers)`);
-  if (hd && !stream.clients.size && !stream.ffmpeg && !stream.restartTimer) {
+  const preloaded = hd ? HD_PRELOAD : LOW_PRELOAD;
+  if (!preloaded && !stream.clients.size && !stream.ffmpeg && !stream.restartTimer) {
     stream.stopped = false;
     stream.restartDelay = 1000;
     stream.start();
@@ -1234,7 +1250,7 @@ wssRtsp.on('connection', (ws, req) => {
   const leave = () => {
     if (!stream.clients.has(ws)) return;
     stream.removeClient(ws);
-    if (hd && !stream.clients.size && !HD_PRELOAD) stream.stop();
+    if (!preloaded && !stream.clients.size) stream.stop();
     console.log(`[rtsp-ws] client left ${camera} (${stream.clients.size} viewers)`);
   };
   ws.on('close', leave);

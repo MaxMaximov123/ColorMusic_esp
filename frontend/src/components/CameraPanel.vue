@@ -310,17 +310,25 @@ function startStream() {
         syncBoxes()
       },
       failed() {
+        high = null
         if (showingHD.value) {
           showingHD.value = false
           clearBoxes()
-          startLow()
         }
+        if (!low) startLow()
         highRetry = setTimeout(startHigh, 30000)
       }
     })
   }
-  startLow()
-  if (rtsp && camera.hasHD) startHigh()
+  if (rtsp && camera.hasHD && camera.hdPreloaded) {
+    // HD is already running on the server: do not open a second preview RTSP
+    // session just to show it while the HD player starts. Fall back to preview
+    // in startHigh()'s failed handler if HD cannot connect.
+    startHigh()
+  } else {
+    startLow()
+    if (rtsp && camera.hasHD) startHigh()
+  }
 }
 
 // --- Camera switching ---
